@@ -129,20 +129,25 @@ original_decision  Decision | null   the verdict before conversion. Written toge
                                      with `shadow_converted`, never on its own.
 ```
 
-**Conversion rule.** A `DENY` with at least one violation, where *every*
-violation carries `is_shadow: true`, is recorded as `ALERT`;
-`shadow_converted: true` and `original_decision: 'DENY'` are written alongside
-it. `DENY` is the only convertible verdict — an all-shadow `REVIEW` stays
-`REVIEW`. The conversion happens inside the evaluator, before the hash is
-computed, so the suppressed verdict is part of the signed surface rather than a
-note attached afterwards.
+**Conversion rule.** Under legacy behavior, a `DENY` with at least one
+violation becomes `ALERT` when every violation is from a shadow rule.
+An all-shadow `REVIEW` stays `REVIEW`. When the fixed v2 rule behavior applies
+and no enforcing rule was evaluated, the same fallback converts an all-shadow
+`DENY` to `ALERT` with `shadow_converted: true` and `original_decision: 'DENY'`.
+When at least one enforcing rule was evaluated under the fixed v2 behavior,
+the evaluator derives the returned verdict from enforcing violations and keeps all violations in
+the result. If the verdict differs from the verdict over all violations,
+it writes `shadow_converted: true` and the all-violations verdict as
+`original_decision`, which can be `ALERT`, `REVIEW` or `DENY`. For example,
+an enforcing rule can pass while a shadow violation would have produced
+`ALERT`, yielding `ALLOW` with `original_decision: 'ALERT'`. The evaluator
+sets these fields before hashing. `apps/meshqu-api/src/routes/decisions.ts` · `packages/meshqu-core/src/evaluate-pure.ts` · `apps/meshqu-api/tests/shadow-receipt-integrity.test.ts`
 
-**Participation is not suppression.** `is_shadow` says a shadow-mode rule was
-*applicable*; `shadow_converted` says a shadow-mode rule *changed the verdict*.
-A receipt can carry `is_shadow` on its own — a shadow rule ran, but the outcome
-was not an all-shadow `DENY`. `violations[i].is_shadow` (§1.1) is a third,
-separate field: it marks one violation as coming from a shadow-mode policy, and
-it is bound because the whole `violations` array is bound.
+**Participation and conversion.** `is_shadow` marks that a shadow rule took
+part. `shadow_converted` marks a changed verdict. A receipt can carry
+`is_shadow` alone when the returned verdict stays the same.
+`violations[i].is_shadow` (§1.1) marks an individual violation and is bound
+with the full `violations` array.
 
 **Where the stamp comes from.** Shadow status reaches the evaluator on the
 rules of the frozen policy snapshot, not from live policy state. Replaying a
@@ -518,6 +523,18 @@ breaks the seal. A sealed chain is a closed proof of the entire workflow.
 `parent_step_not_lower`, `chain_id_mismatch`, `proof_boundary`) and seal
 status.
 
+The offline chain bundle verifier returns an `overall` verdict. It applies the
+following conditions in order, using each step's own bundle verdict (§10.5).
+
+| `overall` | Condition | Browser headline |
+| --- | --- | --- |
+| `invalid` | A step is `invalid`, a chain-level check fails, or the seal is invalid. | Chain Verification Failed |
+| `indeterminate` | At least one step is `indeterminate` or the verifier cannot establish a valid seal. An absent seal leaves completeness unproven. | Chain Not Fully Checked |
+| `warn` | The chain has a valid seal, its linkage passes, and at least one step passes with advisories. | Chain Verified with Caveats |
+| `valid` | All steps are `valid`, the chain linkage passes, and a valid seal establishes completeness. | Chain Verified |
+
+`packages/meshqu-verify-lib/src/chain-bundle.ts` · `packages/meshqu-verify-lib/src/__tests__/chain-rollup-follows-step-verdict.test.ts` · `apps/meshqu-verify/src/components/chain-bundle-results.tsx` · `apps/meshqu-verify/src/components/__tests__/chain-headline-follows-overall.test.tsx`
+
 ## 8. Decision Outcomes (post-decision tracking)
 
 Separate from the receipt itself. A decision-outcome record carries:
@@ -626,21 +643,9 @@ a receipt whose shadow fields were stripped or added after signing fails
 
 ### 10.4 Failure codes
 
-These are the codes this page describes. **It is not the complete set.**
-
-- `@meshqu/types` declares **57** `BundleFailureCode` members. **42** are listed
-  below. The other **15** are emitted by the shipped verifier and are not yet
-  described here.
-- `@meshqu/verify-lib` — the browser verifier, a deliberately independent
-  implementation — declares its **own** union carrying **17 further** codes.
-  Some are advisory or apply to browser-specific checks; interpret each code
-  together with its verification status.
-- Across both packages the union is **74** codes, of which **32** are not listed
-  below.
-
-A code's absence from this list is a documentation gap, not evidence that the
-verifier cannot emit it. Do not treat the list as an exhaustive contract, and do
-not build a public claim on a code being missing from it.
+This section lists selected codes from `@meshqu/types` and the browser
+verifier, `@meshqu/verify-lib`. Interpret each code together with its sub-claim
+status (§10.3).
 
 ```
 bundle.unknown_version
@@ -696,6 +701,19 @@ approval_lineage.unknown_ratifier
 approval_lineage.policy_rules_hash_mismatch
 ```
 
+The Node and browser verifiers also report these approval-lineage content findings.
+
+| Code | Condition |
+| --- | --- |
+| `approval_lineage.workflow_state_not_ratified` | The approval receipt's `workflow_state` differs from `ratified`. |
+| `approval_lineage.foreign_tenant` | An approval receipt's tenant differs from the supplied expected tenant, or approval receipts used for the same snapshot disagree on tenant. |
+| `approval_lineage.tenant_not_anchored` | The verifier used at least one approval receipt and received no expected tenant. The tenant check is `not_checked` unless another finding already makes approval lineage `invalid`. |
+| `approval_lineage.receipt_key_mismatch` | The approval receipt's `policy_version_id` differs from the key it is filed under in `policy_approval_receipts.json`. |
+| `approval_lineage.ratified_after_decision` | `ratified_at` is strictly later than the decision timestamp. Equal timestamps pass this check. |
+| `approval_lineage.ratification_order_unestablished` | The verifier cannot parse the ratification or decision timestamp under its timezone-suffix check. A date-time without an explicit timezone or an unparseable timestamp triggers this finding. The verifier accepts bare calendar dates such as `2026-05-08` and `2026-05`. |
+
+`packages/meshqu-core/src/bundle.ts` · `packages/meshqu-verify-lib/src/bundle.ts` · `packages/meshqu-core/tests/ccr-202-approval-content.test.ts`
+
 ### 10.5 Verdict roll-up and exit codes
 
 The ten sub-claims roll up to one headline verdict, with precedence
@@ -743,11 +761,13 @@ Selected receipt and decision endpoints are listed below. The
 | --- | --- | --- | --- |
 | `POST /v1/decisions/evaluate` | API key + tenant | tenant-tier | Implemented |
 | `POST /v1/decisions/record` | API key + tenant | tenant-tier; `idempotency_key` required | Implemented |
-| `POST /v1/decisions/:id/replay` | API key + tenant | tenant-tier | Implemented |
+| `GET /v1/decisions` | Authenticated tenant + `decisions:read` | tenant-tier | Implemented. Filters and list-row metadata (§15). `apps/meshqu-api/src/routes/decisions.ts` · `apps/meshqu-api/tests/decisions/person-review-read-route.test.ts` |
+| `POST /v1/decisions/:id/replay` | Authenticated tenant + `decisions:read`. In `enforce` mode, machine callers require an admissible licence. | tenant-tier | Implemented. In this release both v2 engine selectors return `legacy`. An eligible replay reports `reevaluation.status: matches` without a second evaluation (§15). `apps/meshqu-api/src/routes/decisions.ts` · `apps/meshqu-api/tests/replay/v2-reevaluation.test.ts` |
 | `GET /v1/receipts/:decisionId` | **Public, unauth** | 300 req/min per IP | Implemented. Also resolves approval-receipt and agent-licence ids (§18) |
 | `GET /v1/receipts/:decisionId/bundle?format=json\|tar` | Public, unauth | 60 req/min per IP | Implemented; may be disabled by the operator |
 | `POST /v1/agent-licences` (issue) · `POST /v1/agent-licences/:id/revoke` | **Human session only** (`humanGovernanceAct` — an API key receives 403) | tenant-tier | Implemented |
 | `GET /v1/agent-licences` (list) · `GET /v1/agent-licences/:id` | API key + tenant | tenant-tier | Implemented |
+| `GET /v1/chains` | Authenticated tenant + `decisions:read` | tenant-tier | Implemented. Opens pinned pages, or pages or counts newly eligible chains since an earlier anchor (§15). `apps/meshqu-api/src/routes/chain-feed.ts` · `packages/meshqu-storage/tests/integration/chain-tenancy-guard.test.ts` |
 | `GET /v1/chains/:chainId/bundle?format=json\|tar` | Public, unauth | 30 req/min per IP | Implemented |
 | `GET /v1/chains/:chainId/verify` | Public, unauth | 100 req/min per IP | Implemented |
 | `GET /v1/chains/:chainId/seal` | Public, unauth | 300 req/min per IP | Implemented |
@@ -755,8 +775,10 @@ Selected receipt and decision endpoints are listed below. The
 | `GET /v1/forms/:formId/api-contract` | Public, unauth | 60 req/min | Implemented |
 | `GET /v1/forms/:formId/receipts/:decisionId` | Public, unauth | 300 req/min | Implemented |
 | `POST /v1/forms/:formId/submit` | **Public, unauth — and a write** | 100 req/min per (form, IP) | Implemented. Evaluates and **mints a signed receipt** with no API key presented |
+| `POST /v1/policies/:id/versions/:version/ratify` | Verified human session + `policies:write` | tenant-tier | Implemented. Records `separation_exception` when granted at ratification (§15). `apps/meshqu-api/src/routes/policies.ts` · `packages/meshqu-storage/tests/integration/ratify-sole-administrator-exception.test.ts` |
+| `GET /v1/settings` | Authenticated tenant + `policies:read` | tenant-tier | Implemented. Returns stored settings and effective enforcement calculated from freshly read settings and the deployment configuration (§15). `apps/meshqu-api/src/routes/settings.ts` · `apps/meshqu-api/tests/settings/effective-enforcement-matches-gates.test.ts` |
 
-These public receipt, chain, and form paths do not require an API key or tenant
+The receipt, chain and form paths marked Public above do not require an API key or tenant
 header. Possession of a receipt, chain, or form identifier may permit access to
 the corresponding resource or submission to the form. See
 [Authentication → Public paths](/getting-started/authentication#public-paths)
@@ -890,6 +912,11 @@ the structured `actor` row, decision outcomes.
 | RFC 8785 canonical JSON | **Planned** | The current receipt profile is `meshqu-canonical/v0`. |
 | Decision outcome tracking | Implemented | Outcome details are not part of the signed receipt. |
 | Audit trail (hash-chained, immutable to application callers) | Implemented | See the [storage-layer limit](/concepts/decision-assurance#storage-layer-immutability). |
+| Tenant Decision Chain feed (`GET /v1/chains`) | Implemented | Lists the caller's chains in a UTC window, with an unlinked decision as one step. The query opens or reopens pinned views, pages through them, and pages or counts newly eligible chains since an earlier anchor. Rows include recorded steps, outcome report presence and observed seal state. `GET /v1/chains/:chainId/verify` checks linked chains of up to 1,000 steps. It returns `422` above that limit. `apps/meshqu-api/src/routes/chains.ts` · `apps/meshqu-api/src/routes/chain-feed.ts` · `apps/meshqu-api/src/schemas/chain-feed.ts` · `packages/meshqu-storage/tests/integration/chain-tenancy-guard.test.ts` |
+| Decision-list filters and row metadata (`GET /v1/decisions`) | Implemented | Filters recorded decisions by recorded verdict, type, policy or group, recording credential, outcome report, failed rule, review flag and recording period. Where a key is repeatable, send it once per value. Rows may include `recording_credential`, `persons_decision` and `persons_decision_level` as metadata alongside the signed receipt. Rejected values or combinations of supported filters return `400`. Unknown keys are ignored. `apps/meshqu-api/src/routes/decisions.ts` · `apps/meshqu-api/src/schemas/decisions.ts` · `packages/meshqu-storage/src/repos/decision-repo.ts` · `apps/meshqu-api/tests/decisions/person-review-read-route.test.ts` · `packages/meshqu-types/__tests__/decision-list-query-repeats.test.ts` · `packages/meshqu-storage/tests/integration/flagged-for-review-definition.test.ts` |
+| Replay comparison under current v2 engine behavior | Implemented | For v2 receipts, replay selects the original engine behavior from the signed receipt timestamp. In this release both v2 selectors return `legacy`, so a v2 receipt that passes replay, signature and snapshot checks reports `reevaluation.status: matches` without a second evaluation. If a different engine mode applies, the comparison uses the same frozen policy snapshot and receipt timestamp. It reports `differs` and includes JSON `exit_code: 8` only if the result's integrity hash changes. An unchanged hash reports `matches`. A successful replay response reports `not_checked` for v1 receipts, a replay, signature or snapshot mismatch, or a comparison that could not run or complete. `apps/meshqu-api/src/routes/decisions.ts` · `packages/meshqu-core/src/evaluator-behaviour.ts` · `apps/meshqu-api/src/services/decision-service.ts` · `apps/meshqu-api/src/schemas/decisions.ts` · `apps/meshqu-api/tests/replay/v2-reevaluation.test.ts` |
+| Ratification exception recorded on a policy version | Implemented | When ratification grants the sole-administrator separation-of-duties exception, `separation_exception` records its ground, counted role, applicable refusals set aside and the consent context. The record is written at ratification and returned on policy-version reads. It is version metadata stored separately from any signed approval receipt. The successful `POST /v1/policies/:id/versions/:version/ratify` response (§11) includes `policy_approval_receipt`. In development or test with optional signing, `policy_approval_receipt` is `null` only when the resolved ratifier private key or key ID is missing. In production, a request that reaches the signing check without a resolved pair returns `400 RATIFICATION_ERROR`. A malformed private key supplied with a key ID enters the signing branch, throws, and reaches the route’s `400 RATIFICATION_ERROR` response. `apps/meshqu-api/src/routes/policies.ts` · `apps/meshqu-api/src/schemas/policies.ts` · `apps/meshqu-api/src/services/policy-service.ts` · `packages/meshqu-storage/tests/integration/ratify-sole-administrator-exception.test.ts` |
+| Tenant effective enforcement (`GET /v1/settings`) | Implemented | Alongside stored settings, `effective` reports maker-checker enforcement and the resolved agent-licence mode, calculated from freshly read settings and the deployment configuration. An API instance can enforce a licence mode cached up to 15 seconds earlier. The response also reports whether exactly one tenant member holds the administrator role. That count supplies one condition for the exception. Ratification evaluates eligibility using its own administrator count. `apps/meshqu-api/src/routes/settings.ts` · `apps/meshqu-api/tests/settings/effective-enforcement-matches-gates.test.ts` · `packages/meshqu-storage/tests/integration/settings-effective-enforcement-read.test.ts` |
 
 ## 16. Terminology
 
